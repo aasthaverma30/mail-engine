@@ -1,0 +1,514 @@
+// Mail Engine — core data model
+// Internal cold-email sending/warmup/unibox tool (Instantly-style), single-tenant.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Auth (single internal team, but modeled so it is not a dead end later)
+// ---------------------------------------------------------------------------
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String?
+  passwordHash String
+  role         UserRole @default(ADMIN)
+  createdAt    DateTime @default(now())
+
+  tasks Task[]
+  deals Deal[]
+}
+
+enum UserRole {
+  ADMIN
+  MEMBER
+}
+
+// ---------------------------------------------------------------------------
+// Mailbox accounts: the sending/receiving identities, and the warmup pool
+// ---------------------------------------------------------------------------
+
+enum MailboxProvider {
+  GOOGLE // Gmail API via OAuth2
+  MICROSOFT // Graph API via OAuth2
+  SMTP_IMAP // generic SMTP send + IMAP read, any host
+}
+
+enum MailboxStatus {
+  CONNECTING
+  ACTIVE
+  WARMING // in warmup-only mode, not yet eligible for real campaigns
+  PAUSED
+  ERROR
+  DISCONNECTED
+}
+
+model MailboxAccount {
+  id       String          @id @default(cuid())
+  email    String          @unique
+  fromName String? // display name sent in the From header — a bare email address with no name is a spam signal
+  provider MailboxProvider
+  status   MailboxStatus   @default(CONNECTING)
+
+  // Generic SMTP/IMAP credentials, or OAuth tokens — all encrypted at rest
+  // (see src/server/crypto.ts). Never store plaintext secrets in columns.
+  smtpHost          String?
+  smtpPort          Int?
+  smtpSecure        Boolean?
+  imapHost          String?
+  imapPort          Int?
+  encryptedPassword String? // SMTP/IMAP app password, AES-256-GCM, base64
+
+  oauthAccessTokenEnc  String? // short-lived; refreshed by worker
+  oauthRefreshTokenEnc String?
+  oauthAccountId       String? // provider's account/tenant id
+  oauthExpiresAt       DateTime?
+
+  // Sending limits & ramp-up ("warmup schedule")
+  dailyCap          Int      @default(20) // hard ceiling once fully ramped
+  rampStartPerDay   Int      @default(3) // first day's volume
+  rampIncrementPerDay Int    @default(2) // + this many allowed per day
+  rampUpDays        Int      @default(28) // days to go from start to cap
+  warmupEnabled     Boolean  @default(true)
+  sendingEnabled    Boolean  @default(false) // real campaign sending, separate from warmup
+  signatureHtml     String?
+  minSendIntervalSec Int     @default(45) // jitter floor between sends from this mailbox
+  maxSendIntervalSec Int     @default(240)
+  sendWindowStartHour Int    @default(8) // local-hour sending window
+  sendWindowEndHour   Int    @default(18)
+  timezone            String @default("UTC")
+
+  // Rolling health score 0-100, recomputed by worker from warmup + deliverability signals
+  healthScore Int @default(100)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  warmupMemberships   WarmupPoolMember[]
+  warmupSentExchanges WarmupExchange[]   @relation("WarmupFrom")
+  warmupRecvExchanges WarmupExchange[]   @relation("WarmupTo")
+  deliverabilityTests DeliverabilityTest[]
+  campaignMailboxes   CampaignMailbox[]
+  sentMessages        Message[]          @relation("SentFromMailbox")
+  threads             Thread[]
+  dailyUsage          MailboxDailyUsage[]
+
+  @@index([provider, status])
+}
+
+// Per-mailbox, per-day send counters — the source of truth for "has this
+// mailbox hit its ramp-adjusted cap today", across both warmup and campaign sends.
+model MailboxDailyUsage {
+  id         String   @id @default(cuid())
+  mailbox    MailboxAccount @relation(fields: [mailboxId], references: [id], onDelete: Cascade)
+  mailboxId  String
+  date       DateTime // truncated to day, in the mailbox's timezone
+  warmupSent Int      @default(0)
+  campaignSent Int    @default(0)
+
+  @@unique([mailboxId, date])
+}
+
+// ---------------------------------------------------------------------------
+// Warmup network: a pool of mailboxes that email each other on a schedule,
+// open/read, sometimes reply, and rescue messages that land in spam.
+// ---------------------------------------------------------------------------
+
+model WarmupPool {
+  id          String   @id @default(cuid())
+  name        String
+  dailyVolumePerMailbox Int @default(5) // target warmup emails per member per day (pre-ramp cap)
+  replyProbability      Float @default(0.35)
+  readDelayMinSec       Int   @default(60)
+  readDelayMaxSec       Int   @default(5400)
+  createdAt   DateTime @default(now())
+
+  members   WarmupPoolMember[]
+  exchanges WarmupExchange[]
+}
+
+model WarmupPoolMember {
+  id        String         @id @default(cuid())
+  pool      WarmupPool     @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  poolId    String
+  mailbox   MailboxAccount @relation(fields: [mailboxId], references: [id], onDelete: Cascade)
+  mailboxId String
+  joinedAt  DateTime       @default(now())
+
+  @@unique([poolId, mailboxId])
+}
+
+enum WarmupFolder {
+  INBOX
+  SPAM
+  OTHER
+  UNKNOWN
+}
+
+enum WarmupExchangeStatus {
+  SCHEDULED
+  SENT
+  DELIVERED // landing folder confirmed by IMAP check
+  OPENED
+  REPLIED
+  RESCUED // moved out of spam
+  FAILED
+}
+
+model WarmupExchange {
+  id        String   @id @default(cuid())
+  pool      WarmupPool @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  poolId    String
+
+  fromMailbox   MailboxAccount @relation("WarmupFrom", fields: [fromMailboxId], references: [id], onDelete: Cascade)
+  fromMailboxId String
+  toMailbox     MailboxAccount @relation("WarmupTo", fields: [toMailboxId], references: [id], onDelete: Cascade)
+  toMailboxId   String
+
+  subject        String
+  bodyText       String
+  messageId      String? // RFC822 Message-ID once sent, for IMAP lookup
+  status         WarmupExchangeStatus @default(SCHEDULED)
+  landedFolder   WarmupFolder?        @default(UNKNOWN)
+  scheduledFor   DateTime
+  sentAt         DateTime?
+  openedAt       DateTime?
+  repliedAt      DateTime?
+  rescuedAt      DateTime?
+  errorMessage   String?
+
+  createdAt DateTime @default(now())
+
+  @@index([status, scheduledFor])
+  @@index([toMailboxId, status])
+}
+
+// ---------------------------------------------------------------------------
+// Deliverability testing: send a probe to a panel of seed inboxes across
+// providers, then check where each copy landed.
+// ---------------------------------------------------------------------------
+
+model SeedInbox {
+  id       String  @id @default(cuid())
+  email    String  @unique
+  provider MailboxProvider
+  label    String? // e.g. "Gmail seed", "Outlook seed", "Yahoo seed"
+  // Credentials to check this seed's IMAP/Graph/Gmail folders after a test send.
+  smtpHost String?
+  imapHost String?
+  encryptedPassword String?
+  oauthRefreshTokenEnc String?
+  active   Boolean @default(true)
+
+  results DeliverabilityResult[]
+}
+
+enum DeliverabilityTestStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+model DeliverabilityTest {
+  id         String   @id @default(cuid())
+  mailbox    MailboxAccount @relation(fields: [mailboxId], references: [id], onDelete: Cascade)
+  mailboxId  String
+  subject    String
+  bodyText   String
+  status     DeliverabilityTestStatus @default(RUNNING)
+  createdAt  DateTime @default(now())
+  completedAt DateTime?
+
+  results DeliverabilityResult[]
+
+  // Summary, filled in once all seeds report back:
+  inboxCount Int @default(0)
+  spamCount  Int @default(0)
+  otherCount Int @default(0)
+}
+
+model DeliverabilityResult {
+  id             String   @id @default(cuid())
+  test           DeliverabilityTest @relation(fields: [testId], references: [id], onDelete: Cascade)
+  testId         String
+  seed           SeedInbox @relation(fields: [seedId], references: [id], onDelete: Cascade)
+  seedId         String
+  landedFolder   WarmupFolder @default(UNKNOWN)
+  spamTriggerWords String[] @default([])
+  checkedAt      DateTime?
+
+  @@unique([testId, seedId])
+}
+
+// ---------------------------------------------------------------------------
+// Campaigns, sequences, leads
+// ---------------------------------------------------------------------------
+
+enum CampaignStatus {
+  DRAFT
+  ACTIVE
+  PAUSED
+  COMPLETED
+}
+
+model Campaign {
+  id        String   @id @default(cuid())
+  name      String
+  status    CampaignStatus @default(DRAFT)
+  dailyLimit Int     @default(50) // total across all assigned mailboxes
+  sendWindowStartHour Int @default(8)
+  sendWindowEndHour   Int @default(18)
+  sendDays            Int[] @default([1,2,3,4,5]) // 0=Sun..6=Sat
+  trackOpens Boolean @default(true)
+  trackClicks Boolean @default(true)
+  stopOnReply Boolean @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  mailboxes      CampaignMailbox[]
+  steps          SequenceStep[]
+  campaignLeads  CampaignLead[]
+}
+
+// Which mailboxes a campaign is allowed to rotate sends through
+model CampaignMailbox {
+  id         String   @id @default(cuid())
+  campaign   Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  campaignId String
+  mailbox    MailboxAccount @relation(fields: [mailboxId], references: [id], onDelete: Cascade)
+  mailboxId  String
+
+  @@unique([campaignId, mailboxId])
+}
+
+model SequenceStep {
+  id          String   @id @default(cuid())
+  campaign    Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  campaignId  String
+  order       Int // 0-based position in the sequence
+  waitDays    Int @default(3) // delay after previous step (0 for the first step)
+  condition   StepCondition @default(ALWAYS)
+
+  variants SequenceVariant[]
+
+  @@unique([campaignId, order])
+}
+
+enum StepCondition {
+  ALWAYS
+  NO_REPLY_YET
+  NO_OPEN_YET
+}
+
+model SequenceVariant {
+  id         String   @id @default(cuid())
+  step       SequenceStep @relation(fields: [stepId], references: [id], onDelete: Cascade)
+  stepId     String
+  label      String @default("A") // "A", "B", ... for A/B testing
+  weight     Int    @default(100) // relative send weight among variants of this step
+  subject    String
+  bodyHtml   String
+
+  messages Message[]
+}
+
+model Lead {
+  id        String   @id @default(cuid())
+  email     String   @unique
+  firstName String?
+  lastName  String?
+  company   String?
+  title     String?
+  website   String?
+  linkedin  String?
+  phone     String?
+  customFields Json?
+  createdAt DateTime @default(now())
+
+  campaignLeads CampaignLead[]
+  deals         Deal[]
+}
+
+enum CampaignLeadStatus {
+  PENDING
+  IN_PROGRESS
+  COMPLETED
+  REPLIED
+  BOUNCED
+  UNSUBSCRIBED
+  PAUSED
+}
+
+model CampaignLead {
+  id         String   @id @default(cuid())
+  campaign   Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  campaignId String
+  lead       Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  leadId     String
+  status     CampaignLeadStatus @default(PENDING)
+  currentStepOrder Int @default(0)
+  nextSendAt DateTime?
+  variantLabelByStep Json? // sticky A/B assignment per step, e.g. {"0":"A","1":"B"}
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  messages Message[]
+
+  @@unique([campaignId, leadId])
+  @@index([status, nextSendAt])
+}
+
+// ---------------------------------------------------------------------------
+// Messages & threads (also feeds the Unibox)
+// ---------------------------------------------------------------------------
+
+enum MessageDirection {
+  OUTBOUND
+  INBOUND
+}
+
+enum MessageStatus {
+  QUEUED
+  SENT
+  DELIVERED
+  OPENED
+  CLICKED
+  BOUNCED
+  FAILED
+}
+
+model Thread {
+  id         String   @id @default(cuid())
+  mailbox    MailboxAccount @relation(fields: [mailboxId], references: [id], onDelete: Cascade)
+  mailboxId  String
+  subject    String
+  participantEmail String // the external counterpart's address
+  lastMessageAt DateTime
+  folder     String @default("replies") // replies | unknown_senders | sent | scheduled
+
+  messages Message[]
+
+  @@index([mailboxId, lastMessageAt])
+}
+
+model Message {
+  id         String   @id @default(cuid())
+  thread     Thread?  @relation(fields: [threadId], references: [id], onDelete: SetNull)
+  threadId   String?
+
+  mailbox    MailboxAccount @relation("SentFromMailbox", fields: [mailboxId], references: [id], onDelete: Cascade)
+  mailboxId  String
+
+  campaignLead CampaignLead? @relation(fields: [campaignLeadId], references: [id], onDelete: SetNull)
+  campaignLeadId String?
+  variant      SequenceVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  variantId    String?
+  replyVariant   ReplyTemplateVariant? @relation(fields: [replyVariantId], references: [id], onDelete: SetNull)
+  replyVariantId String?
+
+  direction  MessageDirection
+  status     MessageStatus @default(QUEUED)
+  rfc822MessageId String?
+  inReplyTo  String?
+  fromEmail  String
+  toEmail    String
+  subject    String
+  bodyHtml   String
+  bodyText   String?
+  attachmentsJson Json? // [{filename, url, mimeType, sizeBytes}]
+
+  trackingPixelId String? @unique // for open tracking
+  queuedAt   DateTime @default(now())
+  sentAt     DateTime?
+  deliveredAt DateTime?
+  openedAt   DateTime?
+  clickedAt  DateTime?
+  bouncedAt  DateTime?
+  errorMessage String?
+
+  @@index([mailboxId, status])
+  @@index([campaignLeadId])
+  @@index([replyVariantId])
+}
+
+/** A locally-stored upload (file or video) available to attach to a Unibox
+ * reply, or to embed/attach when saved as part of a reply template variant. */
+model Upload {
+  id         String   @id @default(cuid())
+  filename   String
+  storedPath String   // relative path under the project's uploads/ dir
+  mimeType   String
+  sizeBytes  Int
+  kind       String   @default("file") // "file" | "video"
+  createdAt  DateTime @default(now())
+}
+
+/** A reusable, named follow-up reply (e.g. "Pricing follow-up"). Holds one or
+ * more variants for subject/body A/B testing — real win-rate comes from each
+ * variant's own Message rows (open/click tracking already wired). */
+model ReplyTemplate {
+  id        String   @id @default(cuid())
+  name      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  variants  ReplyTemplateVariant[]
+}
+
+model ReplyTemplateVariant {
+  id              String   @id @default(cuid())
+  template        ReplyTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  templateId      String
+  label           String   @default("A") // "A", "B", "C" ...
+  subject         String?  // null = keep the thread's own "Re: ..." subject
+  bodyHtml        String
+  bodyText        String?
+  attachmentsJson Json?    // [{filename, url, mimeType, sizeBytes}]
+  createdAt       DateTime @default(now())
+
+  messages Message[]
+
+  @@index([templateId])
+}
+
+// ---------------------------------------------------------------------------
+// Simple CRM: pipeline + tasks, surfaced in the Unibox
+// ---------------------------------------------------------------------------
+
+enum DealStage {
+  INTERESTED
+  MEETING_BOOKED
+  MEETING_COMPLETED
+  WON
+  LOST
+}
+
+model Deal {
+  id        String   @id @default(cuid())
+  lead      Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  leadId    String
+  owner     User?    @relation(fields: [ownerId], references: [id], onDelete: SetNull)
+  ownerId   String?
+  stage     DealStage @default(INTERESTED)
+  valueCents Int?     @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([stage])
+}
+
+model Task {
+  id        String   @id @default(cuid())
+  owner     User?    @relation(fields: [ownerId], references: [id], onDelete: SetNull)
+  ownerId   String?
+  title     String
+  dueAt     DateTime?
+  done      Boolean  @default(false)
+  createdAt DateTime @default(now())
+}
