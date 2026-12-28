@@ -1,5 +1,6 @@
 import { prisma } from "@/server/db";
 import Link from "next/link";
+import { LeadImportPanel } from "./LeadImportPanel";
 
 export const dynamic = "force-dynamic";
 
@@ -27,6 +28,8 @@ export default async function LeadsPage() {
         Every lead you&apos;ve ever imported, across all campaigns. To add more, open a campaign and use its
         Leads tab to upload a CSV (e.g. exported from Apollo).
       </p>
+
+      <LeadImportPanel campaigns={campaigns.map((c) => ({ id: c.id, name: c.name }))} />
 
       <div className="mb-8">
         <h2 className="mb-2 text-sm font-medium text-zinc-300">Lists (campaigns)</h2>
