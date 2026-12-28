@@ -51,15 +51,24 @@ export function CampaignDetailClient({
     router.refresh();
   }
 
-  async function importCsv() {
+  async function importCsvText(text: string) {
     const res = await fetch(`/api/campaigns/${campaign.id}/leads`, {
       method: "POST",
       headers: { "Content-Type": "text/csv" },
-      body: csvText,
+      body: text,
     });
     const body = await res.json();
     setImportResult(res.ok ? `Imported ${body.imported}, skipped ${body.skipped}` : body.error);
     router.refresh();
+  }
+
+  async function importCsv() {
+    await importCsvText(csvText);
+  }
+
+  async function importCsvFile(file: File) {
+    const text = await file.text();
+    await importCsvText(text);
   }
 
   async function addStep() {
@@ -121,9 +130,19 @@ export function CampaignDetailClient({
       {tab === "Leads" && (
         <div>
           <p className="mb-2 text-sm text-zinc-400">
-            Paste CSV with headers: email,firstName,lastName,company,title,website,linkedin,phone (extra
-            columns become personalization tokens).
+            Upload a CSV (e.g. exported from Apollo) with headers: email,firstName,lastName,company,title,website,linkedin,phone
+            (extra columns become personalization tokens) — or paste CSV text below.
           </p>
+          <input
+            type="file"
+            accept=".csv,text/csv"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) importCsvFile(file);
+              e.target.value = "";
+            }}
+            className="mb-4 block text-sm text-zinc-400 file:mr-3 file:rounded file:border-0 file:bg-indigo-600 file:px-3 file:py-1.5 file:text-sm file:text-white hover:file:bg-indigo-500"
+          />
           <textarea
             value={csvText}
             onChange={(e) => setCsvText(e.target.value)}
