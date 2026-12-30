@@ -11,6 +11,7 @@ import type {
   SequenceStep,
   SequenceVariant,
 } from "@prisma/client";
+import { RichTextEditor } from "./RichTextEditor";
 
 type FullCampaign = Campaign & {
   steps: (SequenceStep & { variants: SequenceVariant[] })[];
@@ -18,7 +19,13 @@ type FullCampaign = Campaign & {
   campaignLeads: (CampaignLead & { lead: Lead })[];
 };
 
-type Stats = { byStatus: Record<string, number>; totalSent: number; opened: number; clicked: number };
+type Stats = {
+  byStatus: Record<string, number>;
+  totalSent: number;
+  opened: number;
+  clicked: number;
+  perStep: { order: number; waitDays: number; sent: number; opened: number }[];
+};
 
 const TABS = ["Leads", "Editor", "Analytics", "Mailboxes"] as const;
 
@@ -40,6 +47,17 @@ export function CampaignDetailClient({
   const [waitDays, setWaitDays] = useState(3);
   const [selectedMailboxes, setSelectedMailboxes] = useState<string[]>(
     campaign.mailboxes.map((m) => m.mailboxId)
+  );
+
+  // Extra CSV columns (e.g. "email1", "subjectA") imported as personalization
+  // tokens, collected across every lead in this campaign so the variable
+  // picker offers them alongside the standard fields.
+  const customFieldKeys = Array.from(
+    new Set(
+      campaign.campaignLeads.flatMap((cl) =>
+        Object.keys((cl.lead.customFields as Record<string, unknown> | null) ?? {})
+      )
+    )
   );
 
   async function setStatus(status: string) {
@@ -204,13 +222,9 @@ export function CampaignDetailClient({
               onChange={(e) => setSubject(e.target.value)}
               className="mb-2 w-full rounded border border-zinc-700 bg-zinc-800 px-2 py-1.5 text-sm"
             />
-            <textarea
-              placeholder="Body HTML"
-              value={bodyHtml}
-              onChange={(e) => setBodyHtml(e.target.value)}
-              className="mb-2 w-full rounded border border-zinc-700 bg-zinc-800 p-2 text-sm"
-              rows={5}
-            />
+            <div className="mb-2">
+              <RichTextEditor value={bodyHtml} onChange={setBodyHtml} extraTokens={customFieldKeys} />
+            </div>
             <div className="flex items-center gap-2">
               <label className="text-xs text-zinc-400">Wait days before this step:</label>
               <input
@@ -228,15 +242,48 @@ export function CampaignDetailClient({
       )}
 
       {tab === "Analytics" && (
-        <div className="grid grid-cols-4 gap-3 text-sm">
-          <Stat label="Sent" value={stats.totalSent} />
-          <Stat label="Opened" value={stats.opened} />
-          <Stat label="Clicked" value={stats.clicked} />
-          <Stat label="Replied" value={stats.byStatus.REPLIED ?? 0} />
-          <Stat label="Pending" value={stats.byStatus.PENDING ?? 0} />
-          <Stat label="In progress" value={stats.byStatus.IN_PROGRESS ?? 0} />
-          <Stat label="Completed" value={stats.byStatus.COMPLETED ?? 0} />
-          <Stat label="Unsubscribed" value={stats.byStatus.UNSUBSCRIBED ?? 0} />
+        <div>
+          <div className="grid grid-cols-4 gap-3 text-sm">
+            <Stat label="Sent" value={stats.totalSent} />
+            <Stat label="Opened" value={stats.opened} />
+            <Stat label="Clicked" value={stats.clicked} />
+            <Stat label="Replied" value={stats.byStatus.REPLIED ?? 0} />
+            <Stat label="Pending" value={stats.byStatus.PENDING ?? 0} />
+            <Stat label="In progress" value={stats.byStatus.IN_PROGRESS ?? 0} />
+            <Stat label="Completed" value={stats.byStatus.COMPLETED ?? 0} />
+            <Stat label="Unsubscribed" value={stats.byStatus.UNSUBSCRIBED ?? 0} />
+          </div>
+
+          <h3 className="mt-6 mb-2 text-sm font-medium">Sent per step</h3>
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-zinc-800 text-left text-zinc-500">
+                <th className="py-2">Step</th>
+                <th>Wait</th>
+                <th>Sent</th>
+                <th>Opened</th>
+                <th>Open rate</th>
+              </tr>
+            </thead>
+            <tbody>
+              {stats.perStep.map((s) => (
+                <tr key={s.order} className="border-b border-zinc-900">
+                  <td className="py-2">Step {s.order + 1}</td>
+                  <td>{s.waitDays}d</td>
+                  <td>{s.sent}</td>
+                  <td>{s.opened}</td>
+                  <td>{s.sent > 0 ? `${Math.round((s.opened / s.sent) * 100)}%` : "—"}</td>
+                </tr>
+              ))}
+              {stats.perStep.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="py-3 text-zinc-500">
+                    No steps yet — add one in the Editor tab.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
         </div>
       )}
 
