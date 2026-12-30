@@ -45,6 +45,7 @@ export function CampaignDetailClient({
   const [subject, setSubject] = useState("");
   const [bodyHtml, setBodyHtml] = useState("");
   const [waitDays, setWaitDays] = useState(3);
+  const [stepError, setStepError] = useState<string | null>(null);
   const [selectedMailboxes, setSelectedMailboxes] = useState<string[]>(
     campaign.mailboxes.map((m) => m.mailboxId)
   );
@@ -90,7 +91,8 @@ export function CampaignDetailClient({
   }
 
   async function addStep() {
-    await fetch(`/api/campaigns/${campaign.id}/steps`, {
+    setStepError(null);
+    const res = await fetch(`/api/campaigns/${campaign.id}/steps`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -99,6 +101,11 @@ export function CampaignDetailClient({
         variants: [{ label: "A", subject, bodyHtml }],
       }),
     });
+    if (!res.ok) {
+      const body = await res.json().catch(() => null);
+      setStepError(body?.error ? JSON.stringify(body.error) : `Save failed (${res.status})`);
+      return;
+    }
     setSubject("");
     setBodyHtml("");
     router.refresh();
@@ -237,6 +244,7 @@ export function CampaignDetailClient({
             <button onClick={addStep} className="mt-3 rounded bg-indigo-600 px-3 py-1.5 text-sm hover:bg-indigo-500">
               + Add step
             </button>
+            {stepError && <p className="mt-2 text-xs text-red-400">{stepError}</p>}
           </div>
         </div>
       )}
