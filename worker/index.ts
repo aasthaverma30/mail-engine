@@ -136,9 +136,31 @@ async function registerRepeatableJobs() {
   log("bootstrap", `registered repeatable jobs; polling ${mailboxes.length} active mailbox(es)`);
 }
 
-registerRepeatableJobs().catch((err) => {
-  console.error("Failed to register repeatable jobs:", err);
-  process.exit(1);
-});
+// Retries registration with backoff instead of exiting the process. A Redis
+// hiccup (rate limit, brief network blip) used to crash the whole worker,
+// which under `tsx watch`/a process supervisor restarts instantly — a tight
+// crash loop that re-attempts (and re-fails) every registration call on every
+// restart, which is itself enough to keep something like a request-rate cap
+// permanently maxed out. Spacing retries out gives a transient condition room
+// to clear, and keeps a sustained outage from burning unbounded requests.
+async function registerRepeatableJobsWithRetry() {
+  let attempt = 0;
+  for (;;) {
+    try {
+      await registerRepeatableJobs();
+      return;
+    } catch (err) {
+      attempt += 1;
+      const delayMs = Math.min(30_000 * 2 ** (attempt - 1), 30 * 60 * 1000); // 30s, 60s, 120s, ... capped at 30min
+      console.error(
+        `Failed to register repeatable jobs (attempt ${attempt}), retrying in ${Math.round(delayMs / 1000)}s:`,
+        err
+      );
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
+registerRepeatableJobsWithRetry();
 
 log("bootstrap", "worker process started");
