@@ -68,8 +68,30 @@ export async function sendCampaignStep(campaignLeadId: string): Promise<void> {
   let html = personalize(variant.bodyHtml, campaignLead.lead);
   const subject = personalize(variant.subject, campaignLead.lead);
 
+  // Outbound sends need a Thread too, or they never show up anywhere in
+  // Unibox (poll.ts only creates/updates threads for *inbound* mail). Reuse
+  // an existing thread with this counterpart if one exists — e.g. they
+  // already replied, or a previous step already opened one — rather than
+  // forking a second thread or clobbering a "replies" folder back to "sent".
+  const baseSubject = subject.replace(/^(re|fwd):\s*/i, "").trim();
+  const existingThread = await prisma.thread.findFirst({
+    where: { mailboxId: mailbox.id, participantEmail: campaignLead.lead.email, subject: baseSubject },
+  });
+  const thread = existingThread
+    ? await prisma.thread.update({ where: { id: existingThread.id }, data: { lastMessageAt: new Date() } })
+    : await prisma.thread.create({
+        data: {
+          mailboxId: mailbox.id,
+          subject: baseSubject,
+          participantEmail: campaignLead.lead.email,
+          lastMessageAt: new Date(),
+          folder: "sent",
+        },
+      });
+
   const message = await prisma.message.create({
     data: {
+      threadId: thread.id,
       mailboxId: mailbox.id,
       campaignLeadId: campaignLead.id,
       variantId: variant.id,
