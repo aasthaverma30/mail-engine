@@ -63,6 +63,13 @@ function pauseAllForQuota() {
   }, waitMs);
 }
 
+// Belt-and-suspenders: some of these errors surface from BullMQ's internal
+// blocking-connection script calls as unhandled promise rejections rather
+// than a "error" event on the Worker that issued them, so catch it here too.
+process.on("unhandledRejection", (reason) => {
+  if (isQuotaError(reason)) pauseAllForQuota();
+});
+
 function withQuotaBreaker(worker: Worker): Worker {
   allWorkers.push(worker);
   worker.on("error", (err) => {
