@@ -46,7 +46,11 @@ const MAX_QUOTA_BACKOFF_MS = 30 * 60 * 1000;
 let quotaPauseActive = false;
 
 function isQuotaError(err: unknown): boolean {
-  return err instanceof Error && /max requests limit exceeded/i.test(err.message);
+  // Once Upstash starts rejecting requests over the daily cap, it also starts
+  // dropping the underlying connection, so "Connection is closed" errors
+  // follow right behind the explicit "max requests limit exceeded" ones -
+  // both need to trip the breaker, or only half the flood gets stopped.
+  return err instanceof Error && /max requests limit exceeded|connection is closed/i.test(err.message);
 }
 
 function pauseAllForQuota() {
@@ -64,10 +68,14 @@ function pauseAllForQuota() {
 }
 
 // Belt-and-suspenders: some of these errors surface from BullMQ's internal
-// blocking-connection script calls as unhandled promise rejections rather
-// than a "error" event on the Worker that issued them, so catch it here too.
+// blocking-connection script calls as unhandled promise rejections, or on
+// the shared connection's own "error" event, rather than a "error" event on
+// the Worker that issued them — catch it in every place it can appear.
 process.on("unhandledRejection", (reason) => {
   if (isQuotaError(reason)) pauseAllForQuota();
+});
+connection.on("error", (err) => {
+  if (isQuotaError(err)) pauseAllForQuota();
 });
 
 function withQuotaBreaker(worker: Worker): Worker {
