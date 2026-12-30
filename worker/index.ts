@@ -32,80 +32,135 @@ function log(workerName: string, msg: string) {
   console.log(`[${new Date().toISOString()}] [${workerName}] ${msg}`);
 }
 
+// --- Redis quota circuit breaker --------------------------------------------
+//
+// On a request-capped free Redis plan, once the cap is hit every BullMQ
+// Worker's internal poll loop fails and immediately retries — which on its
+// own generates enough requests to keep the cap maxed out forever, even past
+// a daily reset. Pausing every worker for a backoff window on the first such
+// error (instead of letting each one free-spin) gives the quota room to
+// actually recover.
+const allWorkers: Worker[] = [];
+let quotaBackoffMs = 60_000;
+const MAX_QUOTA_BACKOFF_MS = 30 * 60 * 1000;
+let quotaPauseActive = false;
+
+function isQuotaError(err: unknown): boolean {
+  return err instanceof Error && /max requests limit exceeded/i.test(err.message);
+}
+
+function pauseAllForQuota() {
+  if (quotaPauseActive) return;
+  quotaPauseActive = true;
+  const waitMs = quotaBackoffMs;
+  log("circuit-breaker", `Redis request quota exceeded; pausing all workers for ${Math.round(waitMs / 1000)}s`);
+  for (const worker of allWorkers) void worker.pause();
+  setTimeout(() => {
+    log("circuit-breaker", "resuming workers");
+    for (const worker of allWorkers) worker.resume();
+    quotaBackoffMs = Math.min(quotaBackoffMs * 2, MAX_QUOTA_BACKOFF_MS);
+    quotaPauseActive = false;
+  }, waitMs);
+}
+
+function withQuotaBreaker(worker: Worker): Worker {
+  allWorkers.push(worker);
+  worker.on("error", (err) => {
+    if (isQuotaError(err)) pauseAllForQuota();
+  });
+  return worker;
+}
+
 // --- one-job-at-a-time workers -------------------------------------------
 
-new Worker(
-  QUEUE_NAMES.campaignSend,
-  async (job: Job<{ campaignLeadId: string }>) => {
-    await sendCampaignStep(job.data.campaignLeadId);
-  },
-  { connection, concurrency: 5 }
+withQuotaBreaker(
+  new Worker(
+    QUEUE_NAMES.campaignSend,
+    async (job: Job<{ campaignLeadId: string }>) => {
+      await sendCampaignStep(job.data.campaignLeadId);
+    },
+    { connection, concurrency: 5 }
+  )
 ).on("failed", (job, err) => log("campaign-send", `job ${job?.id} failed: ${err.message}`));
 
-new Worker(
-  QUEUE_NAMES.warmupSend,
-  async (job: Job<{ exchangeId: string }>) => {
-    await processWarmupSend(job.data.exchangeId);
-  },
-  { connection, concurrency: 10 }
+withQuotaBreaker(
+  new Worker(
+    QUEUE_NAMES.warmupSend,
+    async (job: Job<{ exchangeId: string }>) => {
+      await processWarmupSend(job.data.exchangeId);
+    },
+    { connection, concurrency: 10 }
+  )
 ).on("failed", (job, err) => log("warmup-send", `job ${job?.id} failed: ${err.message}`));
 
-new Worker(
-  QUEUE_NAMES.warmupFollowUp,
-  async (job: Job<{ exchangeId: string }>) => {
-    await processWarmupFollowUp(job.data.exchangeId);
-  },
-  {
-    connection,
-    concurrency: 10,
-    // IMAP/Graph indexing can lag a few minutes behind send; retry with backoff.
-  }
+withQuotaBreaker(
+  new Worker(
+    QUEUE_NAMES.warmupFollowUp,
+    async (job: Job<{ exchangeId: string }>) => {
+      await processWarmupFollowUp(job.data.exchangeId);
+    },
+    {
+      connection,
+      concurrency: 10,
+      // IMAP/Graph indexing can lag a few minutes behind send; retry with backoff.
+    }
+  )
 ).on("failed", (job, err) => log("warmup-follow-up", `job ${job?.id} failed: ${err.message}`));
 
-new Worker(
-  QUEUE_NAMES.inboxPoll,
-  async (job: Job<{ mailboxId: string }>) => {
-    const count = await pollMailboxInbox(job.data.mailboxId);
-    if (count > 0) log("inbox-poll", `mailbox ${job.data.mailboxId}: imported ${count} message(s)`);
-  },
-  { connection, concurrency: 5 }
+withQuotaBreaker(
+  new Worker(
+    QUEUE_NAMES.inboxPoll,
+    async (job: Job<{ mailboxId: string }>) => {
+      const count = await pollMailboxInbox(job.data.mailboxId);
+      if (count > 0) log("inbox-poll", `mailbox ${job.data.mailboxId}: imported ${count} message(s)`);
+    },
+    { connection, concurrency: 5 }
+  )
 ).on("failed", (job, err) => log("inbox-poll", `job ${job?.id} failed: ${err.message}`));
 
-new Worker(
-  QUEUE_NAMES.deliverabilityTest,
-  async (job: Job<{ testId: string }>) => {
-    await checkDeliverabilityTest(job.data.testId);
-  },
-  { connection, concurrency: 3 }
+withQuotaBreaker(
+  new Worker(
+    QUEUE_NAMES.deliverabilityTest,
+    async (job: Job<{ testId: string }>) => {
+      await checkDeliverabilityTest(job.data.testId);
+    },
+    { connection, concurrency: 3 }
+  )
 ).on("failed", (job, err) => log("deliverability-test", `job ${job?.id} failed: ${err.message}`));
 
 // --- repeatable schedulers --------------------------------------------------
 
-new Worker(
-  QUEUE_NAMES.campaignScheduler,
-  async () => {
-    const count = await scheduleDueCampaignSends();
-    if (count > 0) log("campaign-scheduler", `enqueued ${count} due send(s)`);
-  },
-  { connection }
+withQuotaBreaker(
+  new Worker(
+    QUEUE_NAMES.campaignScheduler,
+    async () => {
+      const count = await scheduleDueCampaignSends();
+      if (count > 0) log("campaign-scheduler", `enqueued ${count} due send(s)`);
+    },
+    { connection }
+  )
 );
 
-new Worker(
-  QUEUE_NAMES.warmupScheduler,
-  async () => {
-    const count = await scheduleTodaysWarmup();
-    log("warmup-scheduler", `scheduled ${count} warmup exchange(s) for today`);
-  },
-  { connection }
+withQuotaBreaker(
+  new Worker(
+    QUEUE_NAMES.warmupScheduler,
+    async () => {
+      const count = await scheduleTodaysWarmup();
+      log("warmup-scheduler", `scheduled ${count} warmup exchange(s) for today`);
+    },
+    { connection }
+  )
 );
 
-new Worker(
-  QUEUE_NAMES.healthScoreRecalc,
-  async () => {
-    await recalculateHealthScores();
-    log("health-score-recalc", "done");
-  },
-  { connection }
+withQuotaBreaker(
+  new Worker(
+    QUEUE_NAMES.healthScoreRecalc,
+    async () => {
+      await recalculateHealthScores();
+      log("health-score-recalc", "done");
+    },
+    { connection }
+  )
 );
 
 // --- bootstrap repeatable job schedules + one inbox-poll trigger per mailbox ---
