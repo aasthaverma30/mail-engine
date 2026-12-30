@@ -292,18 +292,27 @@ export function CampaignDetailClient({
           <p className="mb-2 text-sm text-zinc-400">
             Select which mailboxes this campaign is allowed to rotate sends through.
           </p>
-          <select
-            multiple
-            value={selectedMailboxes}
-            onChange={(e) => setSelectedMailboxes(Array.from(e.target.selectedOptions).map((o) => o.value))}
-            className="h-32 w-80 rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-sm"
-          >
-            {mailboxes.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.email} ({m.healthScore}%)
-              </option>
-            ))}
-          </select>
+          <div className="h-48 w-80 overflow-y-auto rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-sm">
+            {mailboxes.map((m) => {
+              const checked = selectedMailboxes.includes(m.id);
+              return (
+                <label key={m.id} className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 hover:bg-zinc-700">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) =>
+                      setSelectedMailboxes((prev) =>
+                        e.target.checked ? [...prev, m.id] : prev.filter((id) => id !== m.id)
+                      )
+                    }
+                  />
+                  <span>
+                    {m.email} ({m.healthScore}%)
+                  </span>
+                </label>
+              );
+            })}
+          </div>
           <div>
             <button onClick={saveMailboxes} className="mt-2 rounded bg-indigo-600 px-3 py-1.5 text-sm hover:bg-indigo-500">
               Save
