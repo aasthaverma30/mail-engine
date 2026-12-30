@@ -1,7 +1,7 @@
 import { prisma } from "../db";
 import { getMailboxConnector } from "../mailbox";
 import { recordSend } from "../sending/capacity";
-import { warmupFollowUpQueue } from "../queue/queues";
+import { enqueueWarmupFollowUp } from "../queue/queues";
 
 /**
  * Processes one due WarmupExchange: send it from -> to, then schedule the
@@ -33,11 +33,7 @@ export async function processWarmupSend(exchangeId: string): Promise<void> {
     const readDelayMs =
       exchange.pool.readDelayMinSec * 1000 +
       Math.random() * (exchange.pool.readDelayMaxSec - exchange.pool.readDelayMinSec) * 1000;
-    await warmupFollowUpQueue.add(
-      "follow-up",
-      { exchangeId },
-      { delay: readDelayMs, removeOnComplete: true }
-    );
+    await enqueueWarmupFollowUp(exchangeId, readDelayMs / 1000);
   } catch (err) {
     await prisma.warmupExchange.update({
       where: { id: exchangeId },

@@ -1,7 +1,7 @@
 import { prisma } from "../db";
 import { composeWarmupEmail } from "./composer";
 import { remainingCapacity } from "../sending/capacity";
-import { warmupSendQueue } from "../queue/queues";
+import { enqueueWarmupSend } from "../queue/queues";
 
 /**
  * Daily repeatable job (run once, early morning, see worker/index.ts): for
@@ -46,11 +46,7 @@ export async function scheduleTodaysWarmup(now: Date = new Date()): Promise<numb
           },
         });
 
-        await warmupSendQueue.add(
-          "send-warmup",
-          { exchangeId: exchange.id },
-          { delay: Math.max(0, scheduledFor.getTime() - now.getTime()), removeOnComplete: true }
-        );
+        await enqueueWarmupSend(exchange.id, (scheduledFor.getTime() - now.getTime()) / 1000);
         scheduled += 1;
       }
     }

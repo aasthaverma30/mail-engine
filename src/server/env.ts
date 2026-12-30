@@ -2,7 +2,6 @@ import { z } from "zod";
 
 const envSchema = z.object({
   DATABASE_URL: z.string().min(1),
-  REDIS_URL: z.string().min(1),
   MASTER_ENCRYPTION_KEY: z.string().min(1),
   AUTH_SECRET: z.string().min(1),
 

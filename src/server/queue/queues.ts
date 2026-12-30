@@ -1,5 +1,4 @@
-import { Queue } from "bullmq";
-import { getRedisConnection } from "./connection";
+import { getBoss } from "./boss";
 
 /**
  * Queue names, centralized so the Next.js app (producers) and the standalone
@@ -16,15 +15,43 @@ export const QUEUE_NAMES = {
   healthScoreRecalc: "health-score-recalc", // repeatable: recompute MailboxAccount.healthScore
 } as const;
 
-function queue(name: string) {
-  return new Queue(name, { connection: getRedisConnection() });
+/** Creates every queue if it doesn't already exist. Safe to call repeatedly
+ * (from both the web process and the worker process at boot). */
+export async function ensureQueues(): Promise<void> {
+  const boss = await getBoss();
+  for (const name of Object.values(QUEUE_NAMES)) {
+    await boss.createQueue(name);
+  }
 }
 
-export const campaignSendQueue = queue(QUEUE_NAMES.campaignSend);
-export const campaignSchedulerQueue = queue(QUEUE_NAMES.campaignScheduler);
-export const warmupSchedulerQueue = queue(QUEUE_NAMES.warmupScheduler);
-export const warmupSendQueue = queue(QUEUE_NAMES.warmupSend);
-export const warmupFollowUpQueue = queue(QUEUE_NAMES.warmupFollowUp);
-export const inboxPollQueue = queue(QUEUE_NAMES.inboxPoll);
-export const deliverabilityTestQueue = queue(QUEUE_NAMES.deliverabilityTest);
-export const healthScoreRecalcQueue = queue(QUEUE_NAMES.healthScoreRecalc);
+export async function enqueueCampaignSend(campaignLeadId: string, stepOrder: number): Promise<void> {
+  const boss = await getBoss();
+  await boss.send(
+    QUEUE_NAMES.campaignSend,
+    { campaignLeadId },
+    { singletonKey: `send-${campaignLeadId}-${stepOrder}`, retryLimit: 3, retryBackoff: true }
+  );
+}
+
+export async function enqueueWarmupSend(exchangeId: string, delaySeconds: number): Promise<void> {
+  const boss = await getBoss();
+  await boss.send(QUEUE_NAMES.warmupSend, { exchangeId }, { startAfter: Math.max(0, Math.round(delaySeconds)) });
+}
+
+export async function enqueueWarmupFollowUp(exchangeId: string, delaySeconds: number): Promise<void> {
+  const boss = await getBoss();
+  await boss.send(
+    QUEUE_NAMES.warmupFollowUp,
+    { exchangeId },
+    { startAfter: Math.max(0, Math.round(delaySeconds)) }
+  );
+}
+
+export async function enqueueDeliverabilityTest(testId: string, delaySeconds: number): Promise<void> {
+  const boss = await getBoss();
+  await boss.send(
+    QUEUE_NAMES.deliverabilityTest,
+    { testId },
+    { startAfter: Math.max(0, Math.round(delaySeconds)) }
+  );
+}

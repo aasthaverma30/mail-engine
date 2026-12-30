@@ -1,5 +1,5 @@
 import { prisma } from "../db";
-import { campaignSendQueue } from "../queue/queues";
+import { enqueueCampaignSend } from "../queue/queues";
 import { isWithinSendWindow } from "./rampSchedule";
 
 /**
@@ -26,11 +26,7 @@ export async function scheduleDueCampaignSends(now: Date = new Date()): Promise<
   let enqueued = 0;
   for (const lead of dueLeads) {
     if (!isWithinSendWindow(lead.campaign, now)) continue;
-    await campaignSendQueue.add(
-      "send-step",
-      { campaignLeadId: lead.id },
-      { jobId: `send-${lead.id}-${lead.currentStepOrder}`, removeOnComplete: true, removeOnFail: 100 }
-    );
+    await enqueueCampaignSend(lead.id, lead.currentStepOrder);
     enqueued += 1;
   }
   return enqueued;

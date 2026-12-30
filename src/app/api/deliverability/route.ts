@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/server/db";
 import { startDeliverabilityTest } from "@/server/deliverability/runTest";
-import { deliverabilityTestQueue } from "@/server/queue/queues";
+import { enqueueDeliverabilityTest } from "@/server/queue/queues";
 import { z } from "zod";
 
 export async function GET() {
@@ -32,7 +32,7 @@ export async function POST(req: NextRequest) {
 
   // Give mail providers a few minutes to file the probe into inbox/spam
   // before we go looking for it.
-  await deliverabilityTestQueue.add("check", { testId }, { delay: 5 * 60 * 1000 });
+  await enqueueDeliverabilityTest(testId, 5 * 60);
 
   return NextResponse.json({ testId }, { status: 201 });
 }
