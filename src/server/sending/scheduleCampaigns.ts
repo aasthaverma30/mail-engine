@@ -17,6 +17,7 @@ export async function scheduleDueCampaignSends(now: Date = new Date()): Promise<
       campaign: {
         status: "ACTIVE",
         sendDays: { has: now.getUTCDay() },
+        steps: { some: {} },
       },
     },
     include: { campaign: true },

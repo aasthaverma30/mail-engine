@@ -5,7 +5,9 @@ import { getBoss } from "./boss";
  * worker process (consumers, see worker/index.ts) agree on them.
  */
 export const QUEUE_NAMES = {
-  campaignSend: "campaign-send", // one job per CampaignLead "send the next step now"
+  // one job per CampaignLead "send the next step now". "-v2" because a queue's
+  // policy is set at creation and the original was created without "exclusive".
+  campaignSend: "campaign-send-v2",
   campaignScheduler: "campaign-scheduler", // repeatable: scan for leads whose nextSendAt is due
   warmupScheduler: "warmup-scheduler", // repeatable: create today's WarmupExchange rows
   warmupSend: "warmup-send", // one job per due WarmupExchange
@@ -20,7 +22,9 @@ export const QUEUE_NAMES = {
 export async function ensureQueues(): Promise<void> {
   const boss = await getBoss();
   for (const name of Object.values(QUEUE_NAMES)) {
-    await boss.createQueue(name);
+    // "exclusive" = at most one queued-or-active job per singletonKey, so the
+    // 2-minute scheduler can't stack duplicate sends for the same lead.
+    await boss.createQueue(name, name === QUEUE_NAMES.campaignSend ? { policy: "exclusive" } : {});
   }
 }
 

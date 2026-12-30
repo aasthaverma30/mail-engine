@@ -21,12 +21,19 @@ import { addDays } from "date-fns";
  * rather than drops the send.
  */
 export async function sendCampaignStep(campaignLeadId: string): Promise<void> {
-  const campaignLead = await prisma.campaignLead.findUniqueOrThrow({
+  const campaignLead = await prisma.campaignLead.findUnique({
     where: { id: campaignLeadId },
     include: { lead: true, campaign: true },
   });
 
+  if (!campaignLead) return; // campaign deleted after this job was queued
   if (campaignLead.status !== "PENDING" && campaignLead.status !== "IN_PROGRESS") return;
+
+  // The job may have been queued a while ago: re-check that the campaign is
+  // still running (pausing must stop already-queued sends) and that this lead
+  // is still due (a duplicate job must not send the next step early).
+  if (campaignLead.campaign.status !== "ACTIVE") return;
+  if (!campaignLead.nextSendAt || campaignLead.nextSendAt > new Date()) return;
 
   const step = await prisma.sequenceStep.findFirst({
     where: { campaignId: campaignLead.campaignId, order: campaignLead.currentStepOrder },
@@ -34,6 +41,9 @@ export async function sendCampaignStep(campaignLeadId: string): Promise<void> {
   });
 
   if (!step) {
+    // A campaign with no steps at all is unfinished, not completed.
+    const stepCount = await prisma.sequenceStep.count({ where: { campaignId: campaignLead.campaignId } });
+    if (stepCount === 0) return;
     await prisma.campaignLead.update({
       where: { id: campaignLeadId },
       data: { status: "COMPLETED", nextSendAt: null },

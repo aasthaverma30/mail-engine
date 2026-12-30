@@ -1,6 +1,7 @@
 import { prisma } from "@/server/db";
 import Link from "next/link";
 import { CreateCampaignForm } from "./CreateCampaignForm";
+import { DeleteCampaignButton } from "./DeleteCampaignButton";
 import { WarmupStageBadge, HealthScoreBar } from "../warmup/WarmupStageBadge";
 import { computeWarmupStage } from "@/server/warmup/stage";
 
@@ -99,6 +100,7 @@ export default async function CampaignsPage() {
             <th>Opened</th>
             <th>Clicked</th>
             <th>Created</th>
+            <th><span className="sr-only">Actions</span></th>
           </tr>
         </thead>
         <tbody>
@@ -119,12 +121,15 @@ export default async function CampaignsPage() {
                 <td>{opened}{sent > 0 && <span className="ml-1 text-xs text-zinc-500">({Math.round((opened / sent) * 100)}%)</span>}</td>
                 <td>{clicked}{sent > 0 && <span className="ml-1 text-xs text-zinc-500">({Math.round((clicked / sent) * 100)}%)</span>}</td>
                 <td>{c.createdAt.toLocaleDateString()}</td>
+                <td className="text-right">
+                  <DeleteCampaignButton id={c.id} name={c.name} leads={c._count.campaignLeads} />
+                </td>
               </tr>
             );
           })}
           {campaigns.length === 0 && (
             <tr>
-              <td colSpan={7} className="py-6 text-center text-zinc-500">
+              <td colSpan={8} className="py-6 text-center text-zinc-500">
                 No campaigns yet.
               </td>
             </tr>

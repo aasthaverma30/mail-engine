@@ -71,3 +71,12 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
 
   return NextResponse.json({ campaign });
 }
+
+/** Steps, variants, mailbox links and campaign leads cascade; imported leads
+ * and Message rows survive (Message.campaignLeadId is set to null). */
+export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  const { count } = await prisma.campaign.deleteMany({ where: { id } });
+  if (count === 0) return NextResponse.json({ error: "Campaign not found" }, { status: 404 });
+  return NextResponse.json({ ok: true });
+}
